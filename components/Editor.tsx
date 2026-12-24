@@ -1,75 +1,72 @@
-import React, { useRef, useState, useEffect } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
+import CodeMirror, { EditorView, Extension } from '@uiw/react-codemirror';
+import { indentUnit } from '@codemirror/language';
+import { tokyoNight } from '@uiw/codemirror-theme-tokyo-night';
+import { Language } from '../types';
+
+// Each grammar is its own chunk, so only the one in use is downloaded.
+const GRAMMARS: Record<Language, () => Promise<Extension>> = {
+  [Language.PYTHON]: async () => (await import('@codemirror/lang-python')).python(),
+  [Language.JAVASCRIPT]: async () => (await import('@codemirror/lang-javascript')).javascript(),
+  [Language.TYPESCRIPT]: async () =>
+    (await import('@codemirror/lang-javascript')).javascript({ typescript: true }),
+  [Language.JAVA]: async () => (await import('@codemirror/lang-java')).java(),
+  [Language.CPP]: async () => (await import('@codemirror/lang-cpp')).cpp(),
+  [Language.GO]: async () => (await import('@codemirror/lang-go')).go(),
+  [Language.RUST]: async () => (await import('@codemirror/lang-rust')).rust(),
+  [Language.SQL]: async () => {
+    const { sql, SQLite } = await import('@codemirror/lang-sql');
+    return sql({ dialect: SQLite });
+  },
+  [Language.HTML]: async () => (await import('@codemirror/lang-html')).html(),
+};
+
+const INDENT: Partial<Record<Language, string>> = {
+  [Language.JAVASCRIPT]: '  ',
+  [Language.TYPESCRIPT]: '  ',
+  [Language.HTML]: '  ',
+  [Language.GO]: '\t',
+};
 
 interface EditorProps {
   code: string;
+  language: Language;
   onChange: (code: string) => void;
 }
 
-const Editor: React.FC<EditorProps> = ({ code, onChange }) => {
-  const textareaRef = useRef<HTMLTextAreaElement>(null);
-  const lineNumbersRef = useRef<HTMLDivElement>(null);
-  
-  // Count lines based on newline characters
-  const lines = code.split('\n').length;
-  // Generate array of line numbers
-  const lineNumbers = Array.from({ length: Math.max(lines, 1) }, (_, i) => i + 1);
+/** Give this `key={language}` so undo can't bring back another language's code. */
+const Editor: React.FC<EditorProps> = ({ code, language, onChange }) => {
+  const [grammar, setGrammar] = useState<Extension>([]);
 
-  const handleScroll = () => {
-    if (textareaRef.current && lineNumbersRef.current) {
-      lineNumbersRef.current.scrollTop = textareaRef.current.scrollTop;
-    }
-  };
+  useEffect(() => {
+    let current = true;
+    GRAMMARS[language]().then(
+      extension => current && setGrammar(extension),
+      error => console.warn('Syntax highlighting is unavailable:', error),
+    );
+    return () => {
+      current = false;
+    };
+  }, [language]);
 
-  const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
-    if (e.key === 'Tab') {
-      e.preventDefault();
-      const target = e.target as HTMLTextAreaElement;
-      const start = target.selectionStart;
-      const end = target.selectionEnd;
-
-      // Insert 2 spaces for tab
-      const spaces = "  ";
-      const newCode = code.substring(0, start) + spaces + code.substring(end);
-      
-      onChange(newCode);
-      
-      // Restore cursor position (need to defer slightly for React render cycle)
-      setTimeout(() => {
-        if (textareaRef.current) {
-          textareaRef.current.selectionStart = textareaRef.current.selectionEnd = start + spaces.length;
-        }
-      }, 0);
-    }
-  };
+  const extensions = useMemo(
+    () => [
+      grammar,
+      indentUnit.of(INDENT[language] ?? '    '),
+      EditorView.contentAttributes.of({ 'aria-label': 'Code editor' }),
+    ],
+    [grammar, language],
+  );
 
   return (
-    <div className="relative flex h-full w-full font-mono text-sm bg-slate-900 overflow-hidden">
-      {/* Line Numbers */}
-      <div 
-        ref={lineNumbersRef}
-        className="flex-shrink-0 w-12 bg-slate-900 border-r border-slate-800 text-slate-500 text-right py-4 pr-3 select-none overflow-hidden"
-        style={{ fontFamily: "'JetBrains Mono', monospace" }}
-      >
-        {lineNumbers.map((num) => (
-          <div key={num} className="leading-6 h-6">{num}</div>
-        ))}
-      </div>
-
-      {/* Text Area */}
-      <textarea
-        ref={textareaRef}
-        value={code}
-        onChange={(e) => onChange(e.target.value)}
-        onScroll={handleScroll}
-        onKeyDown={handleKeyDown}
-        spellCheck={false}
-        className="flex-1 w-full h-full bg-slate-950/50 text-slate-200 p-4 pt-4 outline-none resize-none leading-6 border-none"
-        style={{ 
-          fontFamily: "'JetBrains Mono', monospace",
-          tabSize: 2,
-        }}
-      />
-    </div>
+    <CodeMirror
+      className="code-editor"
+      value={code}
+      onChange={onChange}
+      theme={tokyoNight}
+      extensions={extensions}
+      basicSetup={{ tabSize: 4 }}
+    />
   );
 };
 

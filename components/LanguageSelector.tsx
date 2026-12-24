@@ -17,25 +17,34 @@ const LanguageSelector: React.FC<LanguageSelectorProps> = ({ selectedLanguage, o
         setIsOpen(false);
       }
     };
+    const handleEscape = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setIsOpen(false);
+    };
     document.addEventListener('mousedown', handleClickOutside);
-    return () => document.removeEventListener('mousedown', handleClickOutside);
+    document.addEventListener('keydown', handleEscape);
+    return () => {
+      document.removeEventListener('mousedown', handleClickOutside);
+      document.removeEventListener('keydown', handleEscape);
+    };
   }, []);
 
   return (
     <div className="relative" ref={dropdownRef}>
       <button
         onClick={() => setIsOpen(!isOpen)}
-        className="flex items-center space-x-2 px-3 py-1.5 rounded-md bg-slate-800 hover:bg-slate-700 border border-slate-700 transition-colors text-sm font-medium text-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500/50 min-w-[140px] justify-between"
+        aria-expanded={isOpen}
+        aria-label={`Language: ${LANGUAGE_CONFIG[selectedLanguage].name}`}
+        className="flex items-center space-x-2 px-3 py-1.5 rounded-md bg-slate-800 hover:bg-slate-700 border border-slate-700 transition-colors text-sm font-medium text-slate-200 outline-none focus:ring-2 focus:ring-indigo-500/50 sm:min-w-[140px] justify-between"
       >
         <div className="flex items-center space-x-2">
            <span>{LANGUAGE_CONFIG[selectedLanguage].icon}</span>
-           <span>{LANGUAGE_CONFIG[selectedLanguage].name}</span>
+           <span className="hidden sm:inline">{LANGUAGE_CONFIG[selectedLanguage].name}</span>
         </div>
         <ChevronDown size={14} className={`transform transition-transform duration-200 ${isOpen ? 'rotate-180' : ''}`} />
       </button>
 
       {isOpen && (
-        <div className="absolute top-full left-0 mt-1 w-56 bg-slate-800 border border-slate-700 rounded-lg shadow-xl z-50 overflow-hidden py-1 animate-in fade-in zoom-in-95 duration-100">
+        <div className="absolute top-full left-0 mt-1 w-56 bg-slate-800 border border-slate-700 rounded-lg shadow-xl z-50 overflow-hidden py-1">
           <div className="max-h-[80vh] overflow-y-auto">
             {Object.entries(LANGUAGE_CONFIG).map(([key, config]) => (
               <button

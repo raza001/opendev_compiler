@@ -1,254 +1,302 @@
-import React, { useState, useEffect } from 'react';
-import { 
-  Play, 
-  Code2, 
-  MessageSquare, 
-  PanelBottomOpen, 
+import { useEffect, useRef, useState } from 'react';
+import {
+  Play,
+  Square,
+  Code2,
+  Globe,
+  Keyboard,
+  MessageSquare,
   PanelBottomClose,
+  PanelBottomOpen,
+  RotateCcw,
   Terminal,
-  Globe
 } from 'lucide-react';
-import { Language, LANGUAGE_CONFIG, ExecutionResult, ChatMessage } from './types';
+import { ChatMessage, ExecutionResult, IDLE_RESULT, Language, LANGUAGE_CONFIG } from './types';
 import Editor from './components/Editor';
 import LanguageSelector from './components/LanguageSelector';
 import OutputConsole from './components/OutputConsole';
 import WebPreview from './components/WebPreview';
 import ChatInterface from './components/ChatInterface';
-import { executeCode, chatWithSearch } from './services/geminiService';
+import { executeCode } from './services/execution';
+import { askGemini, describeChatError } from './services/chat';
+import {
+  Drafts, loadApiKey, loadDrafts, loadLanguage, saveApiKey, saveDrafts, saveLanguage,
+} from './services/storage';
 
-type Tab = 'console' | 'preview';
+type Tab = 'console' | 'input' | 'preview';
+
+const TABS: Record<Tab, { label: string; Icon: typeof Terminal }> = {
+  console: { label: 'Console', Icon: Terminal },
+  input: { label: 'Input', Icon: Keyboard },
+  preview: { label: 'Preview', Icon: Globe },
+};
+
+const defaultTab = (language: Language): Tab => (language === Language.HTML ? 'preview' : 'console');
+
+/** What the assistant is told about the last run. */
+const describeRun = ({ status, stdout, stderr, compilerOutput, message }: ExecutionResult) =>
+  status === 'success' || status === 'error'
+    ? [compilerOutput, stdout, stderr, message].filter(Boolean).join('\n').slice(-4000)
+    : '';
 
 function App() {
-  // State
-  const [language, setLanguage] = useState<Language>(Language.PYTHON);
-  const [code, setCode] = useState<string>(LANGUAGE_CONFIG[Language.PYTHON].defaultCode);
-  const [executionResult, setExecutionResult] = useState<ExecutionResult>({ output: '', status: 'idle' });
+  const [language, setLanguage] = useState(loadLanguage);
+  const [drafts, setDrafts] = useState<Drafts>(loadDrafts);
+  const [stdin, setStdin] = useState('');
+  const [result, setResult] = useState<ExecutionResult>(IDLE_RESULT);
+
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [isChatLoading, setIsChatLoading] = useState(false);
-  
-  // Layout State
-  const [showBottomPanel, setShowBottomPanel] = useState(true);
-  const [showChat, setShowChat] = useState(true);
-  const [activeTab, setActiveTab] = useState<Tab>('console');
+  const [apiKey, setApiKey] = useState(() => loadApiKey() || __DEV_GEMINI_API_KEY__);
 
-  // Intelligent language switching
-  const handleLanguageChange = (newLang: Language) => {
-    if (language === newLang) return;
+  const [showPanel, setShowPanel] = useState(true);
+  const [activeTab, setActiveTab] = useState<Tab>(() => defaultTab(language));
+  // On small screens the chat covers the editor, so it starts closed there.
+  const [showChat, setShowChat] = useState(() => window.matchMedia('(min-width: 1024px)').matches);
 
-    // Only ask for confirmation if the code has been modified from the default
-    const currentDefault = LANGUAGE_CONFIG[language].defaultCode;
-    const isDirty = code.trim() !== currentDefault.trim();
+  const currentRun = useRef<AbortController | null>(null);
 
-    if (isDirty) {
-      const confirmSwitch = window.confirm(
-        `Switching to ${LANGUAGE_CONFIG[newLang].name} will discard your current changes. Continue?`
-      );
-      if (!confirmSwitch) return;
-    }
+  const { defaultCode } = LANGUAGE_CONFIG[language];
+  const code = drafts[language] ?? defaultCode;
+  const isRunning = result.status === 'running';
+  const tabs: Tab[] = language === Language.HTML ? ['preview'] : ['console', 'input'];
 
-    // Update Language and Code
-    setLanguage(newLang);
-    setCode(LANGUAGE_CONFIG[newLang].defaultCode);
-    setExecutionResult({ output: '', status: 'idle' });
-    
-    // Auto-switch tab based on language type
-    if (newLang === Language.HTML) {
-      setActiveTab('preview');
-      setShowBottomPanel(true);
-    } else {
-      setActiveTab('console');
+  useEffect(() => saveLanguage(language), [language]);
+  useEffect(() => {
+    const timer = setTimeout(() => saveDrafts(drafts), 300);
+    return () => clearTimeout(timer);
+  }, [drafts]);
+
+  const setCode = (newCode: string) => setDrafts(prev => ({ ...prev, [language]: newCode }));
+
+  const stopRun = () => {
+    currentRun.current?.abort();
+    currentRun.current = null;
+    setResult(IDLE_RESULT);
+  };
+
+  const handleLanguageChange = (newLanguage: Language) => {
+    if (newLanguage === language) return;
+    stopRun();
+    setLanguage(newLanguage);
+    setActiveTab(defaultTab(newLanguage));
+  };
+
+  const handleReset = () => {
+    if (window.confirm(`Replace your ${LANGUAGE_CONFIG[language].name} code with the example?`)) {
+      setCode(defaultCode);
     }
   };
 
-  const handleRunCode = async () => {
-    setShowBottomPanel(true);
-    
-    // Special handling for HTML - just show preview
-    if (language === Language.HTML) {
-      setActiveTab('preview');
-      setExecutionResult({ output: 'Rendering Preview...', status: 'success' });
-      return;
-    }
+  const handleRun = async () => {
+    setShowPanel(true);
+    setActiveTab(defaultTab(language));
+    if (language === Language.HTML || isRunning) return;
 
-    setActiveTab('console');
-    setExecutionResult({ output: '', status: 'running' });
-    
-    const result = await executeCode(code, language);
-    
-    const isError = result.toLowerCase().includes("error") || result.toLowerCase().includes("exception") || result.toLowerCase().includes("traceback");
-    
-    setExecutionResult({
-      output: result,
-      status: isError ? 'error' : 'success'
-    });
+    const run = new AbortController();
+    currentRun.current = run;
+    setResult({ ...IDLE_RESULT, status: 'running' });
+    try {
+      const finished = await executeCode({ code, language, stdin, signal: run.signal });
+      if (currentRun.current === run) setResult(finished);
+    } catch (error) {
+      // Stopped by the user, who already sees the idle console.
+      if (!run.signal.aborted) throw error;
+    }
+  };
+
+  // Listen on the way down, before the editor uses Ctrl+Enter to add a line.
+  const handleRunRef = useRef(handleRun);
+  handleRunRef.current = handleRun;
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Enter' || !(event.ctrlKey || event.metaKey)) return;
+      event.preventDefault();
+      event.stopPropagation();
+      if (!event.repeat) handleRunRef.current();
+    };
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  }, []);
+
+  const handleSaveApiKey = (key: string) => {
+    saveApiKey(key);
+    setApiKey(key);
   };
 
   const handleSendMessage = async (text: string) => {
-    const userMsg: ChatMessage = {
-      id: Date.now().toString(),
-      role: 'user',
-      text,
-      timestamp: Date.now()
-    };
-    
-    const newHistory = [...messages, userMsg];
-    setMessages(newHistory);
+    const history = messages;
+    const replyId = crypto.randomUUID();
+    const showReply = (reply: Partial<ChatMessage> & { text: string }) =>
+      setMessages(prev => [
+        ...prev.filter(message => message.id !== replyId),
+        { id: replyId, role: 'model', ...reply },
+      ]);
+
+    setMessages([...history, { id: crypto.randomUUID(), role: 'user', text }]);
     setIsChatLoading(true);
 
-    const contextEnhancedMessage = `[Current Language: ${LANGUAGE_CONFIG[language].name}]\n[Current Code Context]:\n${code}\n\nUser Query: ${text}`;
-    
-    const response = await chatWithSearch(contextEnhancedMessage, newHistory);
+    const lastRun = describeRun(result);
+    const message = [
+      `[Current language: ${LANGUAGE_CONFIG[language].name}]`,
+      `[Current code]:\n${code}`,
+      lastRun && `[Output of the last run]:\n${lastRun}`,
+      `User query: ${text}`,
+    ].filter(Boolean).join('\n\n');
 
-    const modelMsg: ChatMessage = {
-      id: (Date.now() + 1).toString(),
-      role: 'model',
-      text: response.text,
-      groundingMetadata: response.groundingMetadata,
-      timestamp: Date.now()
-    };
+    try {
+      showReply(await askGemini({ apiKey, message, history, onText: partial => showReply({ text: partial }) }));
+    } catch (error) {
+      showReply({ text: describeChatError(error), isError: true });
+    } finally {
+      setIsChatLoading(false);
+    }
+  };
 
-    setMessages(prev => [...prev, modelMsg]);
-    setIsChatLoading(false);
+  const handleExplainError = () => {
+    setShowChat(true);
+    if (apiKey && !isChatLoading) {
+      handleSendMessage('Explain the error from the last run and show me how to fix it.');
+    }
   };
 
   return (
-    <div className="flex flex-col h-screen w-full bg-slate-950 text-slate-200 overflow-hidden font-sans">
-      
-      {/* Top Navigation Bar */}
-      <div className="flex-shrink-0 h-14 bg-slate-900 border-b border-slate-800 flex items-center justify-between px-4 z-20 shadow-sm">
-        <div className="flex items-center space-x-4">
-          <div className="flex items-center space-x-2">
-            <div className="p-1.5 bg-indigo-600 rounded-lg shadow-lg shadow-indigo-500/20">
-              <Code2 size={20} className="text-white" />
-            </div>
-            <h1 className="text-lg font-bold bg-clip-text text-transparent bg-gradient-to-r from-white to-slate-400">
-              OmniCode AI
-            </h1>
+    <div className="flex flex-col h-dvh w-full bg-slate-950 text-slate-200 overflow-hidden font-sans">
+      <header className="shrink-0 h-14 bg-slate-900 border-b border-slate-800 flex items-center justify-between gap-2 px-3 sm:px-4 z-20">
+        <div className="flex items-center gap-3">
+          <div className="p-1.5 bg-indigo-600 rounded-lg">
+            <Code2 size={20} className="text-white" />
           </div>
-          <div className="h-6 w-px bg-slate-700 mx-2"></div>
+          <h1 className="hidden md:block text-lg font-bold">OpenDev Compiler</h1>
           <LanguageSelector selectedLanguage={language} onSelect={handleLanguageChange} />
         </div>
 
-        <div className="flex items-center space-x-3">
-          <button 
+        <div className="flex items-center gap-2 sm:gap-3">
+          <button
+            onClick={handleReset}
+            disabled={code === defaultCode}
+            className="p-2 rounded-md text-slate-400 hover:text-white disabled:opacity-40 disabled:hover:text-slate-400"
+            title="Reset to example code"
+            aria-label="Reset to example code"
+          >
+            <RotateCcw size={18} />
+          </button>
+          <button
             onClick={() => setShowChat(!showChat)}
-            className={`p-2 rounded-md transition-colors ${showChat ? 'bg-slate-800 text-indigo-400' : 'text-slate-400 hover:text-white'}`}
-            title="Toggle AI Chat"
+            className={`p-2 rounded-md ${showChat ? 'bg-slate-800 text-indigo-400' : 'text-slate-400 hover:text-white'}`}
+            title="Toggle AI chat"
+            aria-label="Toggle AI chat"
+            aria-pressed={showChat}
           >
             <MessageSquare size={18} />
           </button>
-          
-          <button
-            onClick={handleRunCode}
-            disabled={executionResult.status === 'running'}
-            className="flex items-center space-x-2 px-4 py-1.5 bg-green-600 hover:bg-green-500 text-white font-medium rounded-md shadow-lg shadow-green-900/20 transition-all active:scale-95 disabled:opacity-50 disabled:cursor-not-allowed hover:ring-2 hover:ring-green-500/50 hover:ring-offset-1 hover:ring-offset-slate-900"
-          >
-            {executionResult.status === 'running' ? (
-              <div className="w-4 h-4 border-2 border-white/30 border-t-white rounded-full animate-spin" />
-            ) : (
+          {isRunning ? (
+            <button
+              onClick={stopRun}
+              className="flex items-center gap-2 px-4 py-1.5 bg-red-600 hover:bg-red-500 text-white font-medium rounded-md"
+            >
+              <Square size={14} fill="currentColor" />
+              Stop
+            </button>
+          ) : (
+            <button
+              onClick={handleRun}
+              title="Run (Ctrl+Enter)"
+              className="flex items-center gap-2 px-4 py-1.5 bg-green-700 hover:bg-green-600 text-white font-medium rounded-md"
+            >
               <Play size={16} fill="currentColor" />
-            )}
-            <span>Run</span>
-          </button>
+              Run
+            </button>
+          )}
         </div>
-      </div>
+      </header>
 
-      {/* Main Workspace */}
-      <div className="flex-1 flex overflow-hidden relative">
-        
-        {/* Left Pane: Editor & Output */}
-        <div className="flex-1 flex flex-col min-w-0 transition-all duration-300 relative">
-          
-          {/* Editor Area */}
-          <div className="flex-1 relative overflow-hidden">
-            <Editor code={code} onChange={setCode} />
+      <div className="flex-1 flex min-h-0 relative">
+        <main className="flex-1 flex flex-col min-w-0">
+          <div className="flex-1 min-h-0">
+            <Editor key={language} code={code} language={language} onChange={setCode} />
           </div>
 
-          {/* Bottom Panel (Console/Preview) */}
-          <div 
-            className={`flex-shrink-0 transition-all duration-300 ease-in-out bg-slate-950 border-t border-slate-800 flex flex-col ${showBottomPanel ? 'h-[35%]' : 'h-9'}`}
+          <section
+            className={`shrink-0 border-t border-slate-800 flex flex-col ${showPanel ? 'h-[35%]' : 'h-9'}`}
+            aria-label="Output"
           >
-             {/* Panel Header/Tabs */}
-             <div className="flex items-center justify-between px-2 bg-slate-900/90 border-b border-slate-800 h-9">
-               <div className="flex items-center h-full">
-                  {!showBottomPanel ? (
-                     <button 
-                       onClick={() => setShowBottomPanel(true)} 
-                       className="flex items-center space-x-2 px-2 h-full text-slate-500 hover:text-slate-200 transition-colors text-xs font-semibold uppercase tracking-wider"
-                     >
-                       <PanelBottomOpen size={14} />
-                       <span>Open Panel</span>
-                     </button>
-                  ) : (
-                    <div className="flex space-x-1 h-full pt-1">
-                      <button
-                        onClick={() => setActiveTab('console')}
-                        className={`flex items-center space-x-2 px-4 h-full rounded-t-md text-xs font-medium transition-colors ${
-                          activeTab === 'console' 
-                            ? 'bg-slate-800 text-indigo-400 border-t border-x border-slate-700' 
-                            : 'text-slate-500 hover:text-slate-300 hover:bg-slate-900'
-                        }`}
-                      >
-                        <Terminal size={14} />
-                        <span>Console</span>
-                      </button>
-                      <button
-                        onClick={() => setActiveTab('preview')}
-                        className={`flex items-center space-x-2 px-4 h-full rounded-t-md text-xs font-medium transition-colors ${
-                          activeTab === 'preview' 
-                            ? 'bg-slate-800 text-emerald-400 border-t border-x border-slate-700' 
-                            : 'text-slate-500 hover:text-slate-300 hover:bg-slate-900'
-                        }`}
-                      >
-                        <Globe size={14} />
-                        <span>Preview</span>
-                      </button>
-                    </div>
-                  )}
-               </div>
-               
-               {showBottomPanel && (
-                 <button 
-                   onClick={() => setShowBottomPanel(false)}
-                   className="p-1 rounded text-slate-500 hover:text-slate-300 hover:bg-slate-800"
-                   title="Minimize Panel"
-                 >
-                   <PanelBottomClose size={14} />
-                 </button>
-               )}
-             </div>
+            <div className="shrink-0 flex items-center justify-between px-2 bg-slate-900 border-b border-slate-800 h-9">
+              <div className="flex h-full gap-1">
+                {tabs.map(tab => {
+                  const { label, Icon } = TABS[tab];
+                  const isActive = showPanel && activeTab === tab;
+                  return (
+                    <button
+                      key={tab}
+                      onClick={() => {
+                        setActiveTab(tab);
+                        setShowPanel(true);
+                      }}
+                      aria-pressed={isActive}
+                      className={`flex items-center gap-2 px-3 text-xs font-medium border-b-2 ${
+                        isActive
+                          ? 'border-indigo-400 text-indigo-300'
+                          : 'border-transparent text-slate-400 hover:text-slate-200'
+                      }`}
+                    >
+                      <Icon size={14} />
+                      {label}
+                      {tab === 'input' && stdin && <span className="w-1.5 h-1.5 rounded-full bg-indigo-400" />}
+                    </button>
+                  );
+                })}
+              </div>
+              <button
+                onClick={() => setShowPanel(!showPanel)}
+                className="p-1 rounded text-slate-400 hover:text-slate-200 hover:bg-slate-800"
+                aria-label={showPanel ? 'Minimize panel' : 'Open panel'}
+              >
+                {showPanel ? <PanelBottomClose size={14} /> : <PanelBottomOpen size={14} />}
+              </button>
+            </div>
 
-             {/* Panel Content */}
-             {showBottomPanel && (
-               <div className="flex-1 overflow-hidden bg-slate-950 relative">
-                 {activeTab === 'console' ? (
-                   <OutputConsole 
-                      result={executionResult} 
-                      onClear={() => setExecutionResult(prev => ({ ...prev, output: '', status: 'idle' }))} 
-                   />
-                 ) : (
-                   <div className="h-full w-full p-2 bg-slate-900">
-                     <WebPreview code={code} />
-                   </div>
-                 )}
-               </div>
-             )}
-          </div>
-        </div>
+            {showPanel && (
+              <div className="flex-1 min-h-0 bg-slate-950">
+                {activeTab === 'console' && (
+                  <OutputConsole
+                    result={result}
+                    onClear={() => setResult(IDLE_RESULT)}
+                    onExplainError={handleExplainError}
+                  />
+                )}
+                {activeTab === 'input' && (
+                  <textarea
+                    value={stdin}
+                    onChange={e => setStdin(e.target.value)}
+                    spellCheck={false}
+                    aria-label="Program input"
+                    placeholder="Text your program reads from standard input, one line per prompt."
+                    className="w-full h-full p-4 font-mono text-sm resize-none outline-none placeholder-slate-500"
+                  />
+                )}
+                {activeTab === 'preview' && (
+                  <div className="h-full p-2 bg-slate-900">
+                    <WebPreview code={code} />
+                  </div>
+                )}
+              </div>
+            )}
+          </section>
+        </main>
 
-        {/* Right Pane: AI Chat */}
-        <div 
-          className={`flex-shrink-0 border-l border-slate-800 bg-slate-900 transition-all duration-300 ease-in-out ${showChat ? 'w-[400px]' : 'w-0 border-l-0 opacity-0'} overflow-hidden flex flex-col z-10`}
+        <aside
+          className={`${showChat ? '' : 'hidden'} absolute inset-0 z-10 bg-slate-900 lg:static lg:w-[400px] lg:shrink-0 lg:border-l lg:border-slate-800`}
         >
-          <div className="h-full w-[400px]"> 
-            <ChatInterface 
-              messages={messages} 
-              onSendMessage={handleSendMessage}
-              isLoading={isChatLoading}
-            />
-          </div>
-        </div>
-
+          <ChatInterface
+            messages={messages}
+            onSendMessage={handleSendMessage}
+            isLoading={isChatLoading}
+            hasApiKey={!!apiKey}
+            onSaveApiKey={handleSaveApiKey}
+            onClose={() => setShowChat(false)}
+          />
+        </aside>
       </div>
     </div>
   );

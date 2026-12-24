@@ -14,28 +14,35 @@ export interface ChatMessage {
   id: string;
   role: 'user' | 'model';
   text: string;
-  timestamp: number;
-  groundingMetadata?: GroundingMetadata;
+  /** The request failed and `text` is the reason. Never sent back to the model. */
+  isError?: boolean;
+  sources?: ChatSource[];
 }
 
-export interface GroundingMetadata {
-  groundingChunks?: GroundingChunk[];
-  groundingSupports?: any[];
-  webSearchQueries?: string[];
-}
-
-export interface GroundingChunk {
-  web?: {
-    uri: string;
-    title: string;
-  };
+export interface ChatSource {
+  uri: string;
+  title: string;
 }
 
 export interface ExecutionResult {
-  output: string;
-  error?: string;
-  status: 'success' | 'error' | 'idle' | 'running';
+  status: 'idle' | 'running' | 'success' | 'error';
+  stdout: string;
+  stderr: string;
+  /** Compiler errors and warnings. */
+  compilerOutput: string;
+  /** One-line summary, e.g. "Exited with code 1". */
+  message?: string;
+  /** Which service ran the code. */
+  engine?: string;
+  durationMs?: number;
 }
+
+export const IDLE_RESULT: ExecutionResult = {
+  status: 'idle',
+  stdout: '',
+  stderr: '',
+  compilerOutput: '',
+};
 
 export const LANGUAGE_CONFIG: Record<Language, { name: string; defaultCode: string; icon: string }> = {
   [Language.PYTHON]: {
